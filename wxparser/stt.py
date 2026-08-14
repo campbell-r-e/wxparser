@@ -135,6 +135,16 @@ def transcribe(wav_path: Path, cfg: Config) -> Transcript:
     except (OSError, json.JSONDecodeError) as e:
         raise STTError(f"could not read whisper JSON at {json_path}: {e}") from e
 
+    return transcript_from_whisper_json(data)
+
+
+def transcript_from_whisper_json(data: dict) -> Transcript:
+    """Build a Transcript from whisper.cpp's ``-ojf`` JSON.
+
+    Split out from transcribe() so a transcript produced on another machine
+    (remote_stt) is parsed by exactly this code — term correction, confidence
+    weighting and offset rounding included. Two parsers would drift.
+    """
     segments: list[TranscriptSegment] = []
     conf_sum = 0.0  # token-weighted, so long segments count proportionally
     conf_n = 0
@@ -165,8 +175,14 @@ def transcribe(wav_path: Path, cfg: Config) -> Transcript:
     )
 
 
-def transcribe_samples(samples: np.ndarray, cfg: Config) -> Transcript:
-    """Transcribe an int16 mono numpy segment by staging it to a temp WAV."""
+def transcribe_samples(samples: np.ndarray, cfg: Config, transport=None) -> Transcript:
+    """Transcribe an int16 mono numpy segment by staging it to a temp WAV.
+
+    ``transport`` is the callable that turns the staged WAV into a Transcript.
+    It defaults to the local whisper-cli; main.py hands a remote_stt transport
+    to the extra worker threads so they transcribe off-box instead. Staging,
+    enhancement and cleanup are identical either way.
+    """
     from .capture import write_wav  # local import avoids a circular import at load
 
     if cfg.stt_enhance:
@@ -176,7 +192,7 @@ def transcribe_samples(samples: np.ndarray, cfg: Config) -> Transcript:
     with tempfile.TemporaryDirectory(prefix="wxparser-stt-") as tmp:
         wav_path = Path(tmp) / "segment.wav"
         write_wav(wav_path, samples, cfg)
-        return transcribe(wav_path, cfg)
+        return (transport or transcribe)(wav_path, cfg)
 
 
 # whisper hallucinates these stock phrases on non-speech audio (silence, music,

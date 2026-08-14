@@ -101,6 +101,34 @@ class Config:
     # the reference box) stays a few segments behind without the queue growing
     # unbounded; alert narratives ignore it. 0 would shed everything -- min 1.
     stt_max_queue: int = field(default_factory=lambda: max(1, int(_env("WX_STT_MAX_QUEUE", "4"))))
+    # Remote STT workers (comma-separated base URLs, e.g.
+    # "http://192.168.68.75:8091"). Each URL adds one worker thread that pulls
+    # from the SAME queue as the local worker and transcribes off-box, so the
+    # queue drains faster instead of shedding. Empty (default) = local only,
+    # byte-for-byte the old behaviour.
+    #
+    # Measured 2026-08-13 on this 2-core Core2Duo: small.en-q5_1 could no longer
+    # keep up -- queue pinned at stt_max_queue, 1041 of 3403 STT-eligible
+    # segments shed (30.6%) over ~39h with stt_errors=0. base.en-q5_1 keeps up
+    # but mis-hears local place names badly enough to be dangerous in a warning
+    # ("Frankton" -> "Franklin", a different real town). A remote worker buys
+    # back small.en's accuracy instead of trading it away.
+    stt_remote_urls: tuple[str, ...] = field(default_factory=lambda: tuple(
+        u.strip() for u in _env("WX_STT_REMOTE_URLS", "").split(",") if u.strip()))
+    # Threads the REMOTE box should use. Its own core count, not this one's.
+    stt_remote_threads: int = field(
+        default_factory=lambda: int(_env("WX_STT_REMOTE_THREADS", "3")))
+    # Remote gets a longer wall-clock budget than local: the far end may be
+    # slower per clip and the WAV has to cross the network.
+    stt_remote_timeout_mult: float = field(
+        default_factory=lambda: float(_env("WX_STT_REMOTE_TIMEOUT_MULT", "2.5")))
+    # Consecutive failures before a remote worker stops taking segments, and how
+    # long it stays out. While out it consumes nothing, so the local worker sees
+    # the whole queue and the pipeline degrades to single-worker, never to loss.
+    stt_remote_fail_threshold: int = field(
+        default_factory=lambda: max(1, int(_env("WX_STT_REMOTE_FAIL_THRESHOLD", "3"))))
+    stt_remote_cooldown_s: float = field(
+        default_factory=lambda: float(_env("WX_STT_REMOTE_COOLDOWN_S", "120")))
     # Diagnostic, off unless set: append every segment's fingerprint to this file
     # for offline gate tuning. The gate's similarity metric can only be judged
     # against REAL repeats, and those need several loop cycles of live audio

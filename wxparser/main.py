@@ -44,6 +44,7 @@ from .fingerprint import dump_vector, Fingerprinter, NoveltyGate
 from .health import Heartbeat
 from .notify import post_webhook
 from .pipeline import PipelineState, apply_readings, write_alert_detail_if_any
+from .remote_stt import RemoteSTTError, build_transcribers
 from .same import SAMEMessage, SAMEMonitor
 from .segment import segment_level_dbfs, segment_stream
 from .store import build_alert, build_report
@@ -152,9 +153,27 @@ def _stt_worker(
     cfg: Config,
     once: bool,
     state: PipelineState,
+    transport=None,
+    gate=None,
+    requeue_seq=None,
+    name: str = "local",
 ) -> None:
+    """Drain the STT queue.
+
+    One of these runs per configured worker. ``transport`` is what turns audio
+    into a Transcript (local whisper-cli by default, a remote_stt transport for
+    off-box workers). ``gate`` lets a worker decline to consume at all — a
+    remote worker whose circuit breaker is open must leave segments for the
+    local worker rather than claim and fail them. ``requeue_seq`` is the
+    producer's tie-break counter: when the far end fails the segment goes back
+    on the queue, so a transport fault costs latency, not audio.
+    """
     hb = state.hb
     while not _STOP.is_set():
+        if gate is not None and not gate():
+            # Breaker open: take nothing, so the local worker sees the queue.
+            time.sleep(0.5)
+            continue
         try:
             prio, _seq, payload = q.get(timeout=0.5)
         except queue.Empty:
@@ -165,7 +184,17 @@ def _stt_worker(
         if prio == _PRIO_ALERT:
             print(f"  >> PRIORITY (alert narrative) {seg.duration_s:5.1f}s", flush=True)
         try:
-            transcript = transcribe_samples(seg.samples, cfg)
+            transcript = transcribe_samples(seg.samples, cfg, transport=transport)
+        except RemoteSTTError as e:
+            # The far end, not the audio, is the problem. Give the segment back
+            # so the local worker transcribes it instead of dropping it.
+            if requeue_seq is not None:
+                q.put((prio, next(requeue_seq), payload))
+            print(f"  ~ STT[{name}] handed back: {e}", file=sys.stderr, flush=True)
+            if hb is not None:
+                hb.set(queue_depth=q.qsize()); hb.flush()
+            q.task_done()
+            continue
         except Exception as e:  # keep the service alive on a single bad segment
             print(f"  ! STT error: {e}", file=sys.stderr, flush=True)
             if hb is not None:
@@ -284,8 +313,24 @@ def run_live(cfg: Config, once: bool = False) -> int:
                           deduper=deduper, db=db, hb=hb)
     q: "queue.PriorityQueue" = queue.PriorityQueue()
     seq = itertools.count()  # tie-breaker so PriorityQueue never compares payloads
-    worker = threading.Thread(target=_stt_worker, args=(q, cfg, once, state), daemon=True)
-    worker.start()
+
+    workers = [threading.Thread(target=_stt_worker, args=(q, cfg, once, state),
+                                daemon=True)]
+    # One extra worker per remote whisper service. They share this queue, so a
+    # segment is claimed by exactly one of them -- get() is the atomic claim.
+    remotes = build_transcribers(cfg)
+    for rt in remotes:
+        workers.append(threading.Thread(
+            target=_stt_worker, args=(q, cfg, once, state),
+            kwargs={"transport": rt, "gate": rt.available, "requeue_seq": seq,
+                    "name": rt.url},
+            daemon=True))
+    for w in workers:
+        w.start()
+    if remotes:
+        print(f"  STT workers: 1 local + {len(remotes)} remote "
+              f"({', '.join(r.url for r in remotes)})", flush=True)
+    worker = workers[0]  # kept for the existing shutdown join
 
     # SAME decode runs here on the producer thread; when a burst fires, open a
     # priority window so the spoken narrative that follows is transcribed first.
@@ -355,8 +400,12 @@ def run_live(cfg: Config, once: bool = False) -> int:
                      " -> queued" + (" PRIORITY" if prio == _PRIO_ALERT else ""))
     finally:
         _STOP.set()
-        q.put((-1, next(seq), None))  # highest-priority poison pill -> prompt exit
-        worker.join(timeout=5)
+        # One highest-priority poison pill per worker: a pill is consumed by
+        # whichever thread takes it, so N workers need N pills to all exit.
+        for _ in workers:
+            q.put((-1, next(seq), None))
+        for w in workers:
+            w.join(timeout=5)
     return 0
 
 
