@@ -171,7 +171,7 @@ def test_stt_worker_none_db_hb(tmp_path, monkeypatch):
         "Tornado warning for Delaware County until 630 PM. Take cover spotter activation.",
         "Sunrise today is at 6.13 AM and sunset is at 9.15 PM.",  # almanac, db/hb None branches
     ])
-    monkeypatch.setattr(main, "transcribe_samples", lambda s, c: _t(next(texts)))
+    monkeypatch.setattr(main, "transcribe_samples", lambda s, c, transport=None: _t(next(texts)))
     q = _q.PriorityQueue()
     seq = itertools.count()
 
@@ -185,7 +185,7 @@ def test_stt_worker_none_db_hb(tmp_path, monkeypatch):
 def test_worker_error_without_hb(tmp_path, monkeypatch):
     main._STOP.clear()
 
-    def boom(s, c):
+    def boom(s, c, transport=None):
         raise RuntimeError("x")
     monkeypatch.setattr(main, "transcribe_samples", boom)
     q = _q.PriorityQueue()
@@ -205,7 +205,7 @@ def test_worker_db_yes_hb_none(monkeypatch, make_cfg, wxdb):
         # skips the detail-print (the `if details:` false branch)
         "Hazardous weather outlook for central Indiana.",
     ])
-    monkeypatch.setattr(main, "transcribe_samples", lambda s, c: _t(next(texts)))
+    monkeypatch.setattr(main, "transcribe_samples", lambda s, c, transport=None: _t(next(texts)))
     q = _q.PriorityQueue()
     seq = itertools.count()
 

@@ -9,6 +9,32 @@ Each release is also published on
 same notes. Every version below passed CI: full test suite, 100% line + branch
 coverage, and `ruff check .` clean.
 
+## [Unreleased]
+
+### Added
+
+- **Transcription can be spread across multiple machines.** `WX_STT_REMOTE_URLS`
+  takes a comma-separated list of whisper HTTP workers; each gets its own worker
+  thread and its own circuit breaker, all draining the same priority queue. Since
+  `queue.get()` is already an atomic claim, a segment is transcribed by exactly one
+  worker — no cross-machine coordination and no duplicate work. Failure costs
+  latency, not audio: a worker whose breaker is open claims nothing (leaving the
+  queue to the local worker, i.e. the old behaviour), and a transport failure puts
+  the segment back on the queue rather than dropping it.
+- `stt.transcript_from_whisper_json()` split out of `transcribe()` so a transcript
+  produced on another machine is parsed by the same code — term correction and
+  confidence weighting cannot drift between local and remote.
+- Measured `base.en` vs `small.en` place-name accuracy on live KJY93 audio, in
+  `docs/USAGE.md` §11. `base.en` renders "Frankton" as "Franklin" — a different real
+  Indiana town — which is why added capacity is preferred over dropping the model.
+
+### Context
+
+- On a 2-core Core2Duo, `small.en-q5_1` stopped keeping up: `queue_depth` pinned at
+  `stt_max_queue` and 1041 of 3403 STT-eligible segments were shed (30.6%) over ~39 h
+  with `stt_errors` at 0 — throughput, not faults. `/health` still reported `ok`,
+  because shedding is not currently a health signal.
+
 ## [1.0.12] — 2026-08-04
 
 ### Fixed

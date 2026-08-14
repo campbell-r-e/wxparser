@@ -89,7 +89,8 @@ def test_run_live_once(tmp_path, monkeypatch, make_cfg):
     monkeypatch.setattr(
         main, "stream_frames",
         lambda c, on_retry=None, should_stop=None: _frames("s" + "S" * 70 + "s" * 60, c))
-    monkeypatch.setattr(main, "transcribe_samples", lambda samples, c: _t("Highs around 80."))
+    monkeypatch.setattr(main, "transcribe_samples",
+                        lambda samples, c, transport=None: _t("Highs around 80."))
     # covers the producer loop + worker wiring; the save itself is racy on shutdown
     # (the poison pill out-prioritises a 1-segment backlog by design) and is covered
     # deterministically by the _stt_worker tests, so only assert clean completion.
@@ -109,7 +110,8 @@ def test_run_live_dumps_fingerprints_when_configured(tmp_path, monkeypatch, make
     monkeypatch.setattr(
         main, "stream_frames",
         lambda c, on_retry=None, should_stop=None: _frames("s" + "S" * 70 + "s" * 60, c))
-    monkeypatch.setattr(main, "transcribe_samples", lambda samples, c: _t("Highs around 80."))
+    monkeypatch.setattr(main, "transcribe_samples",
+                        lambda samples, c, transport=None: _t("Highs around 80."))
     assert main.run_live(cfg, once=True) == 0
     main._STOP.clear()
     stamps, mat = read_dump(dump, cfg.fp_n_mels * cfg.fp_time_bins)
@@ -203,7 +205,8 @@ def test_run_live_repeat_and_same_enabled(tmp_path, monkeypatch, make_cfg):
         yield from _frames(p, c)                 # novel
         yield from _frames(p, c)                 # identical -> repeat (gated)
     monkeypatch.setattr(main, "stream_frames", frames)
-    monkeypatch.setattr(main, "transcribe_samples", lambda s, c: _t("Highs around 80."))
+    monkeypatch.setattr(main, "transcribe_samples",
+                        lambda s, c, transport=None: _t("Highs around 80."))
     assert main.run_live(cfg, once=False) == 0   # SAME-enabled + priming + repeat paths
     main._STOP.clear()
 
@@ -233,7 +236,7 @@ def test_stt_worker_full_paths(tmp_path, monkeypatch, make_cfg):
         "Sunrise today is at 6.13 AM and sunset is at 9.15 PM.",                       # almanac
         "[BLANK_AUDIO]",                                                               # blank
     ])
-    monkeypatch.setattr(main, "transcribe_samples", lambda s, c: _t(next(texts)))
+    monkeypatch.setattr(main, "transcribe_samples", lambda s, c, transport=None: _t(next(texts)))
     q = _q.PriorityQueue()
     seq = itertools.count()
 
@@ -265,8 +268,9 @@ def test_stt_worker_once_stops_after_save(tmp_path, monkeypatch, make_cfg):
     cfg = make_cfg()
     db = Database(cfg)
     db.clear()
-    monkeypatch.setattr(main, "transcribe_samples",
-                        lambda s, c: _t("At Muncie, the temperature was 80 degrees."))
+    def _muncie(s, c, transport=None):
+        return _t("At Muncie, the temperature was 80 degrees.")
+    monkeypatch.setattr(main, "transcribe_samples", _muncie)
     q = _q.PriorityQueue()
 
     class Seg:
@@ -294,8 +298,9 @@ def test_stt_worker_fails_loud_on_store_error(monkeypatch, make_cfg):
     )
     main._STOP.clear()
     cfg = make_cfg()
-    monkeypatch.setattr(main, "transcribe_samples",
-                        lambda s, c: _t("At Muncie, the temperature was 80 degrees."))
+    def _muncie(s, c, transport=None):
+        return _t("At Muncie, the temperature was 80 degrees.")
+    monkeypatch.setattr(main, "transcribe_samples", _muncie)
 
     def boom(*a, **k):
         raise RuntimeError("db gone")
@@ -338,7 +343,7 @@ def test_stt_worker_low_confidence_stored_not_voted(tmp_path, monkeypatch, capsy
     garbled = Transcript(text="At Muncie, the temperature was 12 degrees.",
                          segments=[TranscriptSegment(0.0, 1.0, "x")], language="en",
                          avg_confidence=0.21)
-    monkeypatch.setattr(main, "transcribe_samples", lambda s, c: garbled)
+    monkeypatch.setattr(main, "transcribe_samples", lambda s, c, transport=None: garbled)
     q = _q.PriorityQueue()
 
     class Seg:
@@ -374,7 +379,7 @@ def test_stt_worker_survives_transcribe_error(tmp_path, monkeypatch):
     main._STOP.clear()
     cfg = Config(out_dir=tmp_path)
 
-    def _boom(s, c):
+    def _boom(s, c, transport=None):
         raise RuntimeError("boom")
     monkeypatch.setattr(main, "transcribe_samples", _boom)
     q = _q.PriorityQueue()
@@ -427,7 +432,7 @@ def test_run_live_breaks_when_stopped(tmp_path, monkeypatch, make_cfg):
         main._STOP.set()
         return _frames("s" + "S" * 70 + "s" * 60, c)
     monkeypatch.setattr(main, "stream_frames", frames)
-    monkeypatch.setattr(main, "transcribe_samples", lambda s, c: _t("x"))
+    monkeypatch.setattr(main, "transcribe_samples", lambda s, c, transport=None: _t("x"))
     assert main.run_live(cfg, once=False) == 0
     main._STOP.clear()
 

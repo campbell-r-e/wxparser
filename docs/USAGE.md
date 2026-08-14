@@ -473,3 +473,61 @@ WX_WHISPER_MODEL=~/whisper.cpp/models/ggml-base.en-q5_1.bin python3 -m wxparser.
 Unlike `tiny.en`, both `base.en` and `small.en` absorb the vocabulary prompt cleanly, so keep
 `WX_STT_PROMPT` on. After a model upgrade, `deploy/reprocess.sh` will NOT re-transcribe old
 audio (the WAVs aren't kept) — the better model improves the record from that point forward.
+
+### Dropping to `base.en` costs warning accuracy
+
+Falling back is the documented remedy, but it is not free, and the cost lands exactly where
+it hurts most: local place names in a warning. Measured on live KJY93 audio (2026-08-13),
+same 28 s segment, same BLAS build:
+
+| Broadcast | `base.en-q5_1` | `small.en-q5_1` |
+| --- | --- | --- |
+| Fortville | Forgyll | Fordville |
+| Lapel | LePalle | LaPel |
+| Edgewood | Antwood | **Edgewood** |
+| **Frankton** | **Franklin** | **Frankton** |
+| Summitville | Summettville | **Summitville** |
+| Country Club Heights | split in two | **Country Club Heights** |
+
+`base.en` also hallucinated trailing junk (`HTTP Coleman/Slap`) where `small.en` stopped
+cleanly. "Frankton" → "Franklin" is the dangerous class of error: a plausible, real,
+*different* Indiana town. Prefer adding transcription capacity (§11.1) over dropping the
+model, and treat `base.en` as a temporary measure while that capacity is arranged.
+
+---
+
+## 11.1 Remote STT workers (more than one machine)
+
+When one box cannot transcribe as fast as the broadcast produces novel audio, the producer
+sheds segments — `pipeline.shed` climbs and `queue_depth` sits at `WX_STT_MAX_QUEUE`. That is
+capacity, not a fault (`stt_errors` stays 0), so the fix is more transcription, not tuning.
+
+Point the pipeline at one or more machines running a whisper HTTP worker:
+
+```bash
+WX_STT_REMOTE_URLS=http://192.168.0.75:8091,http://192.168.0.76:8091
+```
+
+Each URL gets **its own worker thread and its own circuit breaker**, all pulling from the same
+priority queue. Because `queue.get()` is already an atomic claim, a segment is transcribed by
+exactly one worker — there is no cross-machine coordination, and no chance of duplicate work.
+
+Failure is designed to cost latency, never audio:
+
+- a worker whose breaker is open **takes nothing**, so the queue falls to the local worker and
+  the pipeline degrades to exactly its old single-worker behaviour;
+- a transport failure **puts the segment back** on the queue instead of dropping it;
+- `RemoteSTTError` subclasses `STTError`, so existing error handling already covers it.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WX_STT_REMOTE_URLS` | *(empty)* | Comma-separated worker base URLs. Empty = local only. |
+| `WX_STT_REMOTE_THREADS` | `3` | Threads the **remote** box should use — its core count, not this one's. |
+| `WX_STT_REMOTE_TIMEOUT_MULT` | `2.5` | Wall-clock budget multiplier vs the local timeout. |
+| `WX_STT_REMOTE_FAIL_THRESHOLD` | `3` | Consecutive failures before that worker stops claiming. |
+| `WX_STT_REMOTE_COOLDOWN_S` | `120` | How long it stays out before one trial call. |
+
+The far end must accept `POST /transcribe` with the WAV as the body and return whisper.cpp's
+`-ojf` JSON under `result`. Remote output is parsed by the same
+`stt.transcript_from_whisper_json()` the local path uses, so term correction and confidence
+weighting cannot drift between machines.
