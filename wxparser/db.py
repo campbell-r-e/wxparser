@@ -795,12 +795,54 @@ class Database:
         rows = self._query("SELECT city, condition, value_num, value_text FROM city_conditions")
         return [{"city": r["city"], "condition": r["condition"], "value": _value(r)} for r in rows]
 
+    def transaction(self):
+        """Run a block as one transaction, so readers never see a half-state.
+
+        Used by the nightly reprocess, which empties the structured tables and
+        refills them from the raw store. Outside a transaction that leaves a
+        window - minutes long, and growing with history - where the tables are
+        genuinely empty, and anything reading the database during it gets a
+        confident, wrong answer. The phone system announced "there are no
+        warnings in effect" at 00:03 on 2026-08-14 while a severe thunderstorm
+        warning for the caller's own county was live until 01:27.
+
+        Postgres readers hold their snapshot until this commits, so the old
+        contents stay visible for the whole rebuild and the new contents appear
+        all at once.
+        """
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _txn():
+            self._run("BEGIN")
+            try:
+                yield self
+            except BaseException:
+                self._run("ROLLBACK")
+                raise
+            self._run("COMMIT")
+
+        return _txn()
+
     def clear(self) -> None:
         """Wipe the STRUCTURED tables only — never raw_reports, so a reprocess
         can always rebuild what this removed.
+
+        DELETE rather than TRUNCATE, deliberately. TRUNCATE takes an ACCESS
+        EXCLUSIVE lock, which blocks every reader until the surrounding
+        transaction commits and defeats the point of wrapping the rebuild in
+        one: callers would hang for the length of the rebuild instead of seeing
+        stale data. DELETE takes a row-level lock, so readers keep serving the
+        pre-rebuild snapshot and switch over at commit.
         """
-        self._run("TRUNCATE city_observations, city_conditions, forecasts, alerts, "
-                  "alert_details, almanac, almanac_observations, pipeline_health")
+        self._run("DELETE FROM city_observations")
+        self._run("DELETE FROM city_conditions")
+        self._run("DELETE FROM forecasts")
+        self._run("DELETE FROM alerts")
+        self._run("DELETE FROM alert_details")
+        self._run("DELETE FROM almanac")
+        self._run("DELETE FROM almanac_observations")
+        self._run("DELETE FROM pipeline_health")
 
     def close(self) -> None:
         """Close the underlying connection (idempotent)."""

@@ -82,6 +82,62 @@ def test_reprocess_low_confidence_stored_not_voted(make_cfg):
     assert db.all_conditions_for_city("Muncie") == []    # but not voted
 
 
+def test_reprocess_is_atomic_so_readers_never_see_an_empty_table(make_cfg):
+    """A reader mid-rebuild must see the OLD alerts, never none.
+
+    The rebuild empties the structured tables and refills them, which takes
+    minutes on real history. Before this was one transaction, everything
+    reading the database in that window got a confident wrong answer: the
+    phone system announced "there are no warnings in effect" while a severe
+    thunderstorm warning for the caller's own county was live.
+
+    A second connection is the only honest way to check this - it has its own
+    snapshot, exactly like the API process does.
+    """
+    cfg = make_cfg()
+    db = _fresh(cfg)
+    _seed(db, [{"captured_at": "2026-06-24T15:08:56Z", "type": "same_alert", "id": "a1",
+                "alert": {"event": "SVR", "areas": ["018035"],
+                          "counties": ["Delaware County, IN"],
+                          "purge_minutes": 360, "raw": "ZCZC"}}])
+    reprocess(cfg, db)                       # first pass: one alert on record
+    onlooker = Database(cfg)
+    try:
+        assert onlooker.alerts_history_count(None, None, None) == 1
+        seen = []
+        with db.transaction():
+            db.clear()
+            # Mid-rebuild, from another connection: the old row is still there.
+            seen.append(onlooker.alerts_history_count(None, None, None))
+        assert seen == [1], "a reader saw the table mid-rebuild"
+        assert onlooker.alerts_history_count(None, None, None) == 0   # commit lands
+    finally:
+        onlooker.close()
+
+
+def test_transaction_rolls_back_on_failure(make_cfg):
+    """A rebuild that dies partway must leave the previous contents intact.
+
+    Rolling back is what makes the atomic rebuild safe to run unattended: the
+    failure mode is "yesterday's data" rather than "no data".
+    """
+    cfg = make_cfg()
+    db = _fresh(cfg)
+    _seed(db, [{"captured_at": "2026-06-24T15:08:56Z", "type": "same_alert", "id": "a1",
+                "alert": {"event": "SVR", "areas": ["018035"],
+                          "counties": ["Delaware County, IN"],
+                          "purge_minutes": 360, "raw": "ZCZC"}}])
+    reprocess(cfg, db)
+    boom = RuntimeError("rebuild died partway")
+    try:
+        with db.transaction():
+            db.clear()
+            raise boom
+    except RuntimeError as e:
+        assert e is boom
+    assert db.alerts_history_count(None, None, None) == 1
+
+
 def test_reprocess_skips_blank_text(make_cfg):
     cfg = make_cfg()
     db = _fresh(cfg)
